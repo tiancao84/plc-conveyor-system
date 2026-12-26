@@ -1,0 +1,219 @@
+FUNCTION_BLOCK "FB_ConveyorSystem"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Start_Btn : Bool;        // 传送启动按钮 (常开 NO, 按下为1)
+      Stop_Btn : Bool;         // 传送停止按钮 (Factory IO常闭 NC, 正常为1, 按下为0)
+      EStop_Btn : Bool;        // 急停按钮 (Factory IO常闭 NC, 正常为1, 按下为0)
+      Jog1_Btn : Bool;         // 第一段传送带点动按钮 (常开 NO, 按下为1)
+      Jog2_Btn : Bool;         // 第二段传送带点动按钮 (常开 NO, 按下为1)
+      Jog3_Btn : Bool;         // 第三段传送带点动按钮 (常开 NO, 按下为1)
+      Sensor_End : Bool;       // 第三段末端光电传感器 (有包裹为1, 无包裹为0)
+   END_VAR
+
+   VAR_OUTPUT 
+      KM1_Conv1 : Bool;        // 第一段传送带电机接触器
+      KM2_Conv2 : Bool;        // 第二段传送带电机接触器
+      KM3_Conv3 : Bool;        // 第三段传送带电机接触器
+      Arm_MoveZ : Bool;        // 两轴机械臂 Z轴下移 (3D场景执行器)
+      Arm_MoveX : Bool;        // 两轴机械臂 X轴横移 (3D场景执行器)
+      Arm_Grab : Bool;         // 两轴机械臂 吸盘抓取 (3D场景执行器)
+   END_VAR
+
+   VAR 
+      Auto_Mode : Bool;        // 自动运行模式标志
+      Stop_Seq_Active : Bool;  // 逆序延时停止进行中标志
+      Pkg_Wait_At_End : Bool;  // 包裹到达末端停机等待机械臂取走标志
+      Restart_Mode : Bool;     // 机械臂取走包裹后同时重启模式标志
+      NoPkg_Watch_En : Bool;   // 取走包裹后1分钟无包裹监测使能
+      Sensor_End_Prev : Bool;  // 末端传感器上一周期状态(边沿检测)
+      TON_Start_3to2 {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;   // 启动延时1: 3段->2段 (3s)
+      TON_Start_2to1 {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;   // 启动延时2: 2段->1段 (3s)
+      TON_Stop_1to2 {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;    // 停止延时1: 1段停->2段停 (3s)
+      TON_Stop_2to3 {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;    // 停止延时2: 2段停->3段停 (3s)
+      TON_Arm_Cycle {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;    // 两轴机械臂取货周期定时器 (4s)
+      TON_NoPkg_60s {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;    // 1分钟无新包裹自动停止定时器 (60s)
+      Auto_M1 : Bool;          // 自动模式下电机1运行请求
+      Auto_M2 : Bool;          // 自动模式下电机2运行请求
+      Auto_M3 : Bool;          // 自动模式下电机3运行请求
+   END_VAR
+
+BEGIN
+	// =========================================================================
+	// 程序段 1：急停控制（最高优先级：按下急停按钮 EStop_Btn=0 立即复位所有状态与输出）
+	// =========================================================================
+	IF NOT #EStop_Btn THEN
+	    #Auto_Mode := FALSE;
+	    #Stop_Seq_Active := FALSE;
+	    #Pkg_Wait_At_End := FALSE;
+	    #Restart_Mode := FALSE;
+	    #NoPkg_Watch_En := FALSE;
+	END_IF;
+	
+	// =========================================================================
+	// 程序段 2：自动传送启动与逆序延时停止触发
+	// =========================================================================
+	IF #EStop_Btn THEN
+	    // 按下“传送启动”按钮：进入自动运行模式（首次按3->2->1顺序启动）
+	    IF #Start_Btn AND NOT #Auto_Mode THEN
+	        #Auto_Mode := TRUE;
+	        #Stop_Seq_Active := FALSE;
+	        #Pkg_Wait_At_End := FALSE;
+	        #Restart_Mode := FALSE;
+	        #NoPkg_Watch_En := FALSE;
+	    END_IF;
+	    
+	    // 按下“传送停止”按钮（NC常闭变0）：触发 1->2->3 逆序延时停止
+	    IF (NOT #Stop_Btn) AND #Auto_Mode THEN
+	        #Stop_Seq_Active := TRUE;
+	        #Pkg_Wait_At_End := FALSE;
+	        #NoPkg_Watch_En := FALSE;
+	    END_IF;
+	END_IF;
+	
+	// =========================================================================
+	// 程序段 3：包裹到达末端检测停机 & 两轴机械臂取走包裹后3台电机同时重启
+	// =========================================================================
+	// 当包裹到达第三段传送带末端（Sensor_End 上升沿/高电平）：3台电机停止，等待机械臂取走
+	IF #Auto_Mode AND (NOT #Stop_Seq_Active) AND #Sensor_End AND (NOT #Sensor_End_Prev) THEN
+	    #Pkg_Wait_At_End := TRUE;
+	    #NoPkg_Watch_En := FALSE; // 有新包裹到达末端，复位1分钟无包裹计时
+	END_IF;
+	#Sensor_End_Prev := #Sensor_End;
+	
+	// 两轴机械臂自动取走末端包裹动作时序 (4.0s 完成抓取->抬升->横移->放入滑槽->回原位)
+	#TON_Arm_Cycle(IN := (#Auto_Mode AND #Pkg_Wait_At_End AND #EStop_Btn),
+	               PT := T#4s);
+	
+	IF #Auto_Mode AND #Pkg_Wait_At_End AND #EStop_Btn THEN
+	    #Arm_MoveZ := (#TON_Arm_Cycle.ET < T#1000ms) OR (#TON_Arm_Cycle.ET >= T#2600ms AND #TON_Arm_Cycle.ET < T#3200ms);
+	    #Arm_Grab  := (#TON_Arm_Cycle.ET < T#3200ms);
+	    #Arm_MoveX := (#TON_Arm_Cycle.ET >= T#1800ms AND #TON_Arm_Cycle.ET < T#3800ms);
+	ELSE
+	    #Arm_MoveZ := FALSE;
+	    #Arm_MoveX := FALSE;
+	    #Arm_Grab  := FALSE;
+	END_IF;
+	
+	// 当机械臂取走末端的包裹后（机械臂周期完成且末端传感器已无包裹）：3台电机同时重新启动，并开启1分钟无包裹监测
+	IF #Pkg_Wait_At_End AND #TON_Arm_Cycle.Q AND (NOT #Sensor_End) THEN
+	    #Pkg_Wait_At_End := FALSE;
+	    #Restart_Mode := TRUE;    // 标记为同时重新启动模式
+	    #NoPkg_Watch_En := TRUE;  // 启动1分钟无新包裹到达监测
+	END_IF;
+	
+	// =========================================================================
+	// 程序段 4：无包裹自动停止（包裹被取走后1分钟内无新包裹到达末端，同时停止3台电机）
+	// =========================================================================
+	#TON_NoPkg_60s(IN := (#Auto_Mode AND #NoPkg_Watch_En AND (NOT #Pkg_Wait_At_End) AND (NOT #Stop_Seq_Active) AND #EStop_Btn),
+	               PT := T#60s);
+	
+	IF #TON_NoPkg_60s.Q THEN
+	    #Auto_Mode := FALSE;
+	    #Stop_Seq_Active := FALSE;
+	    #Restart_Mode := FALSE;
+	    #NoPkg_Watch_En := FALSE;
+	END_IF;
+	
+	// =========================================================================
+	// 程序段 5：顺序启动定时器 (3段 -> 延时3s -> 2段 -> 延时3s -> 1段)
+	// =========================================================================
+	#TON_Start_3to2(IN := (#Auto_Mode AND (NOT #Stop_Seq_Active) AND (NOT #Pkg_Wait_At_End) AND (NOT #Restart_Mode) AND #EStop_Btn),
+	                PT := T#3s);
+	#TON_Start_2to1(IN := #TON_Start_3to2.Q,
+	                PT := T#3s);
+	
+	// =========================================================================
+	// 程序段 6：逆序延时停止定时器 (1段立即停 -> 延时3s -> 2段停 -> 延时3s -> 3段停)
+	// =========================================================================
+	#TON_Stop_1to2(IN := (#Auto_Mode AND #Stop_Seq_Active AND #EStop_Btn),
+	               PT := T#3s);
+	#TON_Stop_2to3(IN := #TON_Stop_1to2.Q,
+	               PT := T#3s);
+	
+	IF #TON_Stop_2to3.Q THEN
+	    #Auto_Mode := FALSE;
+	    #Stop_Seq_Active := FALSE;
+	    #Restart_Mode := FALSE;
+	END_IF;
+	
+	// =========================================================================
+	// 程序段 7：自动运行模式各段电机控制逻辑汇总
+	// =========================================================================
+	IF #Auto_Mode AND (NOT #Pkg_Wait_At_End) AND #EStop_Btn THEN
+	    IF NOT #Stop_Seq_Active THEN
+	        // 正常自动运行或机械臂取货后同时重启
+	        #Auto_M3 := TRUE;
+	        #Auto_M2 := #Restart_Mode OR #TON_Start_3to2.Q;
+	        #Auto_M1 := #Restart_Mode OR #TON_Start_2to1.Q;
+	    ELSE
+	        // 逆序延时停止过程中：1段先停 -> 3s后2段停 -> 再3s后3段停
+	        #Auto_M1 := FALSE;
+	        #Auto_M2 := NOT #TON_Stop_1to2.Q;
+	        #Auto_M3 := NOT #TON_Stop_2to3.Q;
+	    END_IF;
+	ELSE
+	    #Auto_M1 := FALSE;
+	    #Auto_M2 := FALSE;
+	    #Auto_M3 := FALSE;
+	END_IF;
+	
+	// =========================================================================
+	// 程序段 8：电机输出合成（自动运行 + 非自动模式下独立点动控制 + 急停保护联锁）
+	// =========================================================================
+	#KM1_Conv1 := #EStop_Btn AND (#Auto_M1 OR ((NOT #Auto_Mode) AND #Jog1_Btn));
+	#KM2_Conv2 := #EStop_Btn AND (#Auto_M2 OR ((NOT #Auto_Mode) AND #Jog2_Btn));
+	#KM3_Conv3 := #EStop_Btn AND (#Auto_M3 OR ((NOT #Auto_Mode) AND #Jog3_Btn));
+END_FUNCTION_BLOCK
+
+DATA_BLOCK "DB_ConveyorA"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+"FB_ConveyorSystem"
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_ConveyorB"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+"FB_ConveyorSystem"
+BEGIN
+END_DATA_BLOCK
+
+ORGANIZATION_BLOCK "Main"
+TITLE = "Main Program Sweep (Cycle)"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+BEGIN
+	// 调用传送带系统 A 控制功能块
+	"DB_ConveyorA"(Start_Btn  := "A_传送启动",
+	               Stop_Btn   := "A_传送停止",
+	               EStop_Btn  := "A_急停按钮",
+	               Jog1_Btn   := "A_点动1",
+	               Jog2_Btn   := "A_点动2",
+	               Jog3_Btn   := "A_点动3",
+	               Sensor_End := "A_末端传感器",
+	               KM1_Conv1  => "A_KM1_第一段传送带",
+	               KM2_Conv2  => "A_KM2_第二段传送带",
+	               KM3_Conv3  => "A_KM3_第三段传送带",
+	               Arm_MoveZ  => "A_机械臂Z轴下移",
+	               Arm_MoveX  => "A_机械臂X轴横移",
+	               Arm_Grab   => "A_机械臂吸盘抓取");
+	
+	// 调用传送带系统 B 控制功能块
+	"DB_ConveyorB"(Start_Btn  := "B_传送启动",
+	               Stop_Btn   := "B_传送停止",
+	               EStop_Btn  := "B_急停按钮",
+	               Jog1_Btn   := "B_点动1",
+	               Jog2_Btn   := "B_点动2",
+	               Jog3_Btn   := "B_点动3",
+	               Sensor_End := "B_末端传感器",
+	               KM1_Conv1  => "B_KM1_第一段传送带",
+	               KM2_Conv2  => "B_KM2_第二段传送带",
+	               KM3_Conv3  => "B_KM3_第三段传送带",
+	               Arm_MoveZ  => "B_机械臂Z轴下移",
+	               Arm_MoveX  => "B_机械臂X轴横移",
+	               Arm_Grab   => "B_机械臂吸盘抓取");
+END_ORGANIZATION_BLOCK
